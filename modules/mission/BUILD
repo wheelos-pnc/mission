@@ -102,7 +102,7 @@ pkg_install(
 )
 
 runtime_module(
-    name = "module",
+    name = "mission",
     components = [":libmission_component.so"],
     files = {
         "conf/bt_trees/loop.xml": "conf/mission/bt_trees/loop.xml",
@@ -112,5 +112,4 @@ runtime_module(
         "runtime/mission.launch": "launch/mission/mission.launch",
         "runtime/mission_config.pb.txt": "conf/mission/mission_config.pb.txt",
     },
-    module_name = "mission",
 )
