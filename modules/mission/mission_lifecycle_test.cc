@@ -1,10 +1,10 @@
-#include "modules/mission/mission_component.h"
-
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -15,14 +15,17 @@
 
 #include "gtest/gtest.h"
 
-#include "cyber/timer/timing_wheel.h"
-#include "modules/common/adapters/adapter_gflags.h"
 #include "execution_state/flags.h"
 #include "execution_state/store.h"
+
+#include "cyber/timer/timing_wheel.h"
+#include "modules/common/adapters/adapter_gflags.h"
 #include "modules/mission/common/mission_context.h"
 #include "modules/mission/common/mission_request_contract.h"
+#include "modules/mission/mission_component.h"
 #include "modules/mission/nodes/action/move_to_node.h"
 #include "modules/mission/nodes/action/park_in_node.h"
+#include "modules/mission/nodes/condition/request_evidence_gate.h"
 
 namespace apollo {
 namespace mission {
@@ -120,7 +123,7 @@ class MissionLifecycleTest : public ::testing::Test {
     std::filesystem::remove(directory_);
   }
 
-  void WriteConfig(int interval) {
+  void WriteConfig(int interval, const std::string& plugin = "") {
     std::ofstream config(directory_ / "config.pb.txt");
     config << "bt_tree_dir: \"" << (directory_ / "trees").string() << "\"\n"
            << "tick_interval_ms: " << interval << "\n"
@@ -130,6 +133,9 @@ class MissionLifecycleTest : public ::testing::Test {
            << suffix_ << "\"\n"
            << "mission_request_ledger_path: \""
            << (directory_ / "requests.db").string() << "\"\n";
+    if (!plugin.empty()) {
+      config << "bt_plugin_path: \"" << plugin << "\"\n";
+    }
     config.close();
     ASSERT_TRUE(config.good());
   }
@@ -277,6 +283,29 @@ TEST_F(MissionLifecycleTest, TypedSubmitIsDurableAndIdempotent) {
   EXPECT_EQ(result.affected_task_identity().aggregate_id(),
             request.mission_id());
 
+  BT::BehaviorTreeFactory gate_factory;
+  gate_factory.registerNodeType<RequestEvidenceGate>(
+      "RequestCommitted", RequestEvidenceKind::kCommitted);
+  gate_factory.registerNodeType<RequestEvidenceGate>(
+      "RequestAccepted", RequestEvidenceKind::kAccepted);
+  const std::string identity_ports =
+      " client_epoch=\"client-epoch\" request_id=\"request-" + suffix_ + "\"";
+  auto committed_gate = gate_factory.createTreeFromText(
+      "<root BTCPP_format=\"4\"><BehaviorTree ID=\"Main\">"
+      "<RequestCommitted" +
+      identity_ports + "/></BehaviorTree></root>");
+  auto accepted_gate = gate_factory.createTreeFromText(
+      "<root BTCPP_format=\"4\"><BehaviorTree ID=\"Main\">"
+      "<RequestAccepted" +
+      identity_ports + "/></BehaviorTree></root>");
+  auto unknown_gate = gate_factory.createTreeFromText(
+      "<root BTCPP_format=\"4\"><BehaviorTree ID=\"Main\">"
+      "<RequestCommitted client_epoch=\"client-epoch\" "
+      "request_id=\"unknown\"/></BehaviorTree></root>");
+  EXPECT_EQ(committed_gate.tickOnce(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(accepted_gate.tickOnce(), BT::NodeStatus::FAILURE);
+  EXPECT_EQ(unknown_gate.tickOnce(), BT::NodeStatus::FAILURE);
+
   execution_state::Options options;
   options.path = FLAGS_execution_state_db_path;
   options.role = execution_state::Role::kPlanning;
@@ -310,6 +339,7 @@ TEST_F(MissionLifecycleTest, TypedSubmitIsDurableAndIdempotent) {
     return context->GetMissionRequestResult(request.identity(), &current) &&
            current.outcome() == MISSION_REQUEST_ACCEPTED;
   }));
+  EXPECT_EQ(accepted_gate.tickOnce(), BT::NodeStatus::SUCCESS);
   ASSERT_TRUE(PublishPlanning(directive, mission_event.sequence, 2,
                               planning::MISSION_SESSION_COMPLETED, false)
                   .ok());
@@ -319,6 +349,8 @@ TEST_F(MissionLifecycleTest, TypedSubmitIsDurableAndIdempotent) {
            current.outcome() == MISSION_REQUEST_TERMINAL &&
            current.terminal_disposition() == MISSION_TASK_COMPLETED;
   }));
+  EXPECT_EQ(committed_gate.tickOnce(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(accepted_gate.tickOnce(), BT::NodeStatus::FAILURE);
 
   MissionRequest duplicate = request;
   ASSERT_TRUE(component_->Proc(std::make_shared<MissionRequest>(duplicate)));
@@ -412,6 +444,72 @@ TEST_F(MissionLifecycleTest, ControlSafetyOutcomeIsCorrelatedAndDurable) {
   EXPECT_TRUE(result.safety_observation().durably_committed());
   EXPECT_EQ(result.safety_observation().commit_sequence(), commit.sequence);
   EXPECT_EQ(result.safety_observation().safety_identity().generation(), 1u);
+}
+
+TEST_F(MissionLifecycleTest, DebugStepsProductionTaskWithPlanningFeedback) {
+  component_ = std::make_unique<MissionHarness>();
+  ASSERT_TRUE(component_->InitializeRuntime(
+      "debug_mission_" + suffix_, (directory_ / "config.pb.txt").string()));
+  component_->SetTickEnabled(false);
+  auto* context = MissionContext::Instance();
+  ASSERT_TRUE(Await([context]() { return context->ExecutionStateHealthy(); }));
+  const auto tasks = component_->RegisteredTasks();
+  ASSERT_NE(std::find(tasks.begin(), tasks.end(), "FunctionalMove"),
+            tasks.end());
+  EXPECT_NE(component_->NodeModels().find("MoveTo"), std::string::npos);
+  auto unknown = Request();
+  unknown.set_task_name("unknown");
+  EXPECT_FALSE(component_->Proc(std::make_shared<MissionRequest>(unknown)));
+  ASSERT_TRUE(component_->Proc(std::make_shared<MissionRequest>(Request())));
+  EXPECT_EQ(component_->TreeSnapshot().tree_status, BT::NodeStatus::IDLE);
+  std::string error;
+  ASSERT_TRUE(component_->Step(&error)) << error;
+  EXPECT_EQ(component_->TreeSnapshot().tree_status, BT::NodeStatus::RUNNING);
+  EXPECT_FALSE(component_->TakeTransitions().empty());
+
+  execution_state::Options options;
+  options.path = FLAGS_execution_state_db_path;
+  options.role = execution_state::Role::kPlanning;
+  options.writer_epoch = "debug-planning-peer";
+  execution_state::Result opened;
+  ASSERT_TRUE(Await([&]() {
+    opened = execution_state::Store::Open(options, &peer_);
+    return !SqlBusy(opened);
+  })) << opened.message;
+  ASSERT_TRUE(opened.ok()) << opened.message;
+  execution_state::Snapshot snapshot;
+  ASSERT_TRUE(Await([this, &snapshot]() {
+    const auto read = peer_->ReadSnapshot(&snapshot);
+    return read.ok() &&
+           snapshot
+               .latest[static_cast<size_t>(execution_state::Channel::kMission)]
+               .has_value();
+  }));
+  const auto& event =
+      *snapshot.latest[static_cast<size_t>(execution_state::Channel::kMission)];
+  planning::MissionDirective directive;
+  ASSERT_TRUE(directive.ParseFromString(event.operation.payload));
+  ASSERT_TRUE(directive.has_activate());
+  ASSERT_TRUE(PublishPlanning(directive, event.sequence, 1,
+                              planning::MISSION_SESSION_EXECUTING, true)
+                  .ok());
+  ASSERT_TRUE(Await([&directive]() {
+    return MissionContext::Instance()
+               ->GetMissionCommandSnapshot()
+               .accepted_mission_identity.SerializeAsString() ==
+           directive.identity().SerializeAsString();
+  }));
+  ASSERT_TRUE(PublishPlanning(directive, event.sequence, 2,
+                              planning::MISSION_SESSION_COMPLETED, false)
+                  .ok());
+  ASSERT_TRUE(Await([]() {
+    const auto status = MissionContext::Instance()->GetPlanningRuntimeStatus();
+    return status && status->mission_session_state() ==
+                         planning::MISSION_SESSION_COMPLETED;
+  }));
+  EXPECT_EQ(component_->TreeSnapshot().tree_status, BT::NodeStatus::RUNNING);
+  ASSERT_TRUE(component_->Step(&error)) << error;
+  EXPECT_EQ(component_->TreeSnapshot().tree_status, BT::NodeStatus::SUCCESS);
 }
 
 TEST_F(MissionLifecycleTest, PeriodicTickCommitsTaskAndConsumesTerminalFeedback) {
@@ -524,6 +622,251 @@ TEST_F(MissionLifecycleTest, InvalidTickIntervalsFailBeforeStartingRuntime) {
     EXPECT_FALSE(MissionContext::Instance()->ExecutionStateHealthy());
     component_.reset();
   }
+}
+
+TEST_F(MissionLifecycleTest, MissingPluginFailsStartup) {
+  WriteConfig(10, "/nonexistent/mission-test-plugin.so");
+  component_ = std::make_unique<MissionHarness>();
+  EXPECT_FALSE(component_->InitializeRuntime(
+      "missing_plugin_" + suffix_, (directory_ / "config.pb.txt").string()));
+  EXPECT_FALSE(MissionContext::Instance()->ExecutionStateHealthy());
+}
+
+TEST_F(MissionLifecycleTest, MoveToUsesInjectedExecutionLifecycle) {
+  class ProbeExecution : public MoveToExecution {
+   public:
+    bool Start(const std::string&, const common::PointENU& goal,
+               std::string* command_id) override {
+      received_x = goal.x();
+      *command_id = "probe-command";
+      ++starts;
+      return true;
+    }
+    BT::NodeStatus Poll(const std::string& command_id) override {
+      EXPECT_EQ(command_id, "probe-command");
+      return BT::NodeStatus::SUCCESS;
+    }
+    bool Cancel(const std::string& command_id) override {
+      EXPECT_EQ(command_id, "probe-command");
+      ++cancels;
+      return true;
+    }
+    double received_x = 0.0;
+    int starts = 0;
+    int cancels = 0;
+  };
+  auto probe = std::make_shared<ProbeExecution>();
+  BT::BehaviorTreeFactory factory;
+  factory.registerBuilder<MoveToNode>(
+      "MoveTo", [probe](const std::string& name, const BT::NodeConfig& config) {
+        return std::make_unique<MoveToNode>(name, config, probe);
+      });
+  auto tree = factory.createTreeFromText(
+      R"(<root BTCPP_format="4"><BehaviorTree ID="Main">
+           <MoveTo goal="3,4"/>
+         </BehaviorTree></root>)");
+  EXPECT_EQ(tree.tickOnce(), BT::NodeStatus::RUNNING);
+  EXPECT_DOUBLE_EQ(probe->received_x, 3.0);
+  tree.haltTree();
+  EXPECT_EQ(probe->cancels, 1);
+  EXPECT_EQ(tree.tickOnce(), BT::NodeStatus::RUNNING);
+  EXPECT_EQ(tree.tickOnce(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(probe->starts, 2);
+  EXPECT_EQ(probe->cancels, 1);
+}
+
+TEST_F(MissionLifecycleTest, ParkInUsesInjectedExecutionLifecycle) {
+  class ProbeExecution : public ParkInExecution {
+   public:
+    bool Start(const std::string& parking_space_id,
+               const planning::PlanningCommand& input,
+               std::string* command_id) override {
+      space = parking_space_id;
+      command = input;
+      *command_id = "park-probe";
+      return true;
+    }
+    BT::NodeStatus Poll(const std::string& command_id) override {
+      EXPECT_EQ(command_id, "park-probe");
+      return BT::NodeStatus::RUNNING;
+    }
+    bool Cancel(const std::string& command_id) override {
+      EXPECT_EQ(command_id, "park-probe");
+      ++cancels;
+      return true;
+    }
+    std::string space;
+    planning::PlanningCommand command;
+    int cancels = 0;
+  };
+  auto probe = std::make_shared<ProbeExecution>();
+  BT::BehaviorTreeFactory factory;
+  factory.registerBuilder<ParkInNode>(
+      "ParkIn", [probe](const std::string& name, const BT::NodeConfig& config) {
+        return std::make_unique<ParkInNode>(name, config, probe);
+      });
+  auto tree = factory.createTreeFromText(
+      R"(<root BTCPP_format="4"><BehaviorTree ID="Main">
+           <ParkIn parking_space_id="P1" parking_point="3,4"
+                   parallel_parking="true" goal_heading="1.5"/>
+         </BehaviorTree></root>)");
+  EXPECT_EQ(tree.tickOnce(), BT::NodeStatus::RUNNING);
+  EXPECT_EQ(probe->space, "P1");
+  EXPECT_EQ(probe->command.action(), planning::COMMAND_ACTIVATE);
+  EXPECT_EQ(probe->command.requested_scene(), planning::SCENE_PARK_IN);
+  EXPECT_FALSE(probe->command.preemptible());
+  EXPECT_EQ(probe->command.goal().parking_goal().parking_space_id(), "P1");
+  EXPECT_DOUBLE_EQ(probe->command.goal().parking_goal().parking_point().x(), 3);
+  EXPECT_EQ(probe->command.goal().parking_goal().parking_space_type(),
+            routing::PARALLEL_PARKING);
+  EXPECT_DOUBLE_EQ(probe->command.goal().goal_heading(), 1.5);
+  EXPECT_EQ(tree.tickOnce(), BT::NodeStatus::RUNNING);
+  tree.haltTree();
+  EXPECT_EQ(probe->cancels, 1);
+}
+
+TEST_F(MissionLifecycleTest, ParkInUsesProductionMissionLifecycle) {
+  std::ofstream tree(directory_ / "trees" / "move.xml");
+  tree << R"(<root BTCPP_format="4"><BehaviorTree ID="FunctionalMove">
+               <ParkIn parking_space_id="P1"/>
+             </BehaviorTree></root>)";
+  tree.close();
+  ASSERT_TRUE(tree.good());
+  component_ = std::make_unique<MissionHarness>();
+  ASSERT_TRUE(component_->InitializeRuntime(
+      "park_mission_" + suffix_, (directory_ / "config.pb.txt").string()));
+  ASSERT_TRUE(Await(
+      []() { return MissionContext::Instance()->ExecutionStateHealthy(); }));
+  ASSERT_TRUE(component_->Proc(std::make_shared<MissionRequest>(Request())));
+
+  execution_state::Options options;
+  options.path = FLAGS_execution_state_db_path;
+  options.role = execution_state::Role::kPlanning;
+  options.writer_epoch = "planning-peer";
+  execution_state::Result opened;
+  ASSERT_TRUE(Await([&]() {
+    opened = execution_state::Store::Open(options, &peer_);
+    return !SqlBusy(opened);
+  })) << opened.message;
+  ASSERT_TRUE(opened.ok()) << opened.message;
+  execution_state::Snapshot snapshot;
+  ASSERT_TRUE(Await([this, &snapshot]() {
+    const auto read = peer_->ReadSnapshot(&snapshot);
+    return read.ok() &&
+           snapshot
+               .latest[static_cast<size_t>(execution_state::Channel::kMission)]
+               .has_value();
+  }));
+  planning::MissionDirective directive;
+  const auto& event =
+      *snapshot.latest[static_cast<size_t>(execution_state::Channel::kMission)];
+  ASSERT_TRUE(directive.ParseFromString(event.operation.payload));
+  ASSERT_TRUE(directive.has_activate());
+  EXPECT_EQ(directive.identity().aggregate_id(), Request().mission_id());
+  EXPECT_EQ(directive.activate().plan().task_type(),
+            planning::MISSION_TASK_PARK_IN);
+  EXPECT_EQ(
+      directive.activate().plan().goal().parking_goal().parking_space_id(),
+      "P1");
+}
+
+TEST_F(MissionLifecycleTest, ProductionFactoryLoadsRequestGates) {
+  std::ofstream tree(directory_ / "trees" / "move.xml");
+  tree << R"(<root BTCPP_format="4"><BehaviorTree ID="FunctionalMove">
+    <Sequence>
+      <RequestCommitted client_epoch="client" request_id="unknown"/>
+      <RequestAccepted client_epoch="client" request_id="unknown"/>
+    </Sequence>
+  </BehaviorTree></root>)";
+  tree.close();
+  ASSERT_TRUE(tree.good());
+  const auto observations = std::make_shared<Observations>();
+  observer_ = cyber::CreateNode("gate_observer_" + suffix_);
+  status_reader_ = observer_->CreateReader<MissionRuntimeStatus>(
+      "/test/mission/status/" + suffix_,
+      [observations](const std::shared_ptr<MissionRuntimeStatus>& status) {
+        std::lock_guard<std::mutex> lock(observations->mutex);
+        observations->latest.CopyFrom(*status);
+      });
+  ASSERT_NE(status_reader_, nullptr);
+  component_ = std::make_unique<MissionHarness>();
+  ASSERT_TRUE(component_->InitializeRuntime(
+      "gate_mission_" + suffix_, (directory_ / "config.pb.txt").string()));
+  ASSERT_TRUE(Await(
+      []() { return MissionContext::Instance()->ExecutionStateHealthy(); }));
+  ASSERT_TRUE(component_->Proc(std::make_shared<MissionRequest>(Request())));
+  ASSERT_TRUE(Await([&observations]() {
+    std::lock_guard<std::mutex> lock(observations->mutex);
+    return observations->latest.state() == MISSION_RUNTIME_FAILED;
+  }));
+}
+
+TEST_F(MissionLifecycleTest, PluginTreeKeepsTerminalStateUntilReplacement) {
+  const char* plugin = std::getenv("MISSION_TEST_PLUGIN");
+  ASSERT_NE(plugin, nullptr);
+  WriteConfig(10, plugin);
+  std::ofstream tree(directory_ / "trees" / "move.xml");
+  tree << R"(<root BTCPP_format="4">
+    <BehaviorTree ID="FunctionalMove">
+      <Sequence>
+        <SimAgriPermit permit="true"/>
+        <Script code="counter := counter + 1"/>
+        <ScriptCondition code="counter == 1"/>
+      </Sequence>
+    </BehaviorTree>
+  </root>)";
+  tree.close();
+  ASSERT_TRUE(tree.good());
+
+  struct TerminalObservations {
+    std::mutex mutex;
+    std::condition_variable changed;
+    int completed = 0;
+    bool failed_after_completion = false;
+  };
+  const auto observations = std::make_shared<TerminalObservations>();
+  observer_ = cyber::CreateNode("plugin_observer_" + suffix_);
+  status_reader_ = observer_->CreateReader<MissionRuntimeStatus>(
+      "/test/mission/status/" + suffix_,
+      [observations](const std::shared_ptr<MissionRuntimeStatus>& status) {
+        std::lock_guard<std::mutex> lock(observations->mutex);
+        if (status->state() == MISSION_RUNTIME_COMPLETED) {
+          ++observations->completed;
+        } else if (observations->completed > 0 &&
+                   status->state() == MISSION_RUNTIME_FAILED) {
+          observations->failed_after_completion = true;
+        }
+        observations->changed.notify_all();
+      });
+  ASSERT_NE(status_reader_, nullptr);
+  component_ = std::make_unique<MissionHarness>();
+  ASSERT_TRUE(component_->InitializeRuntime(
+      "plugin_mission_" + suffix_, (directory_ / "config.pb.txt").string()));
+  ASSERT_TRUE(Await(
+      []() { return MissionContext::Instance()->ExecutionStateHealthy(); }));
+  MissionRequest request = Request();
+  auto* parameter = request.add_parameters();
+  parameter->set_key("counter");
+  parameter->set_int_value(0);
+  ASSERT_TRUE(component_->Proc(std::make_shared<MissionRequest>(request)));
+
+  std::unique_lock<std::mutex> lock(observations->mutex);
+  ASSERT_TRUE(observations->changed.wait_for(
+      lock, std::chrono::seconds(5), [&observations]() {
+        return observations->completed >= 5 ||
+               observations->failed_after_completion;
+      }));
+  EXPECT_GE(observations->completed, 5);
+  EXPECT_FALSE(observations->failed_after_completion);
+  lock.unlock();
+
+  request.set_mission_id("replacement-" + suffix_);
+  request.mutable_parameters(0)->set_int_value(-1);
+  ASSERT_TRUE(component_->Proc(std::make_shared<MissionRequest>(request)));
+  lock.lock();
+  EXPECT_TRUE(observations->changed.wait_for(
+      lock, std::chrono::seconds(5),
+      [&observations]() { return observations->failed_after_completion; }));
 }
 
 TEST_F(MissionLifecycleTest, TaskSubmissionFailureDoesNotReportRunning) {

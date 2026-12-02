@@ -3,6 +3,13 @@ load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 package(default_visibility = ["//visibility:public"])
 
 cc_library(
+    name = "bt_plugin_registry",
+    srcs = ["bt_plugin_registry.cc"],
+    hdrs = ["bt_plugin_registry.h"],
+    deps = ["@behaviortree_cpp"],
+)
+
+cc_library(
     name = "mission_request_contract",
     srcs = ["mission_request_contract.cc"],
     hdrs = ["mission_request_contract.h"],

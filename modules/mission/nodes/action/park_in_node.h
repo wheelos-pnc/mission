@@ -14,18 +14,33 @@
 
 #pragma once
 
+#include <memory>
+#include <string>
+
 #include "behaviortree_cpp/behavior_tree.h"
 
+#include "wheelos_msgs/planning_msgs/planning_command.pb.h"
+
 #include "modules/mission/common/bt_type_converters.h"
-#include "modules/mission/common/mission_context.h"
 
 namespace apollo {
 namespace mission {
 
+class ParkInExecution {
+ public:
+  virtual ~ParkInExecution() = default;
+  virtual bool Start(const std::string& parking_space_id,
+                     const planning::PlanningCommand& command,
+                     std::string* command_id) = 0;
+  virtual BT::NodeStatus Poll(const std::string& command_id) = 0;
+  virtual bool Cancel(const std::string& command_id) = 0;
+};
+
 class ParkInNode : public BT::StatefulActionNode {
  public:
-  ParkInNode(const std::string& name, const BT::NodeConfig& config)
-      : BT::StatefulActionNode(name, config) {}
+  ParkInNode(const std::string& name, const BT::NodeConfig& config);
+  ParkInNode(const std::string& name, const BT::NodeConfig& config,
+             std::shared_ptr<ParkInExecution> execution);
 
   static BT::PortsList providedPorts() {
     return {
@@ -45,6 +60,7 @@ class ParkInNode : public BT::StatefulActionNode {
   void onHalted() override;
 
  private:
+  std::shared_ptr<ParkInExecution> execution_;
   std::string current_command_id_;
 };
 

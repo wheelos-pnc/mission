@@ -14,10 +14,15 @@
 
 #include "modules/mission/nodes/action/park_in_node.h"
 
+#include <memory>
 #include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
 
 #include "cyber/common/log.h"
 #include "cyber/time/time.h"
+#include "modules/mission/common/mission_context.h"
 
 namespace apollo {
 namespace mission {
@@ -36,7 +41,52 @@ std::string BuildParkInCommandId(const std::string& parking_space_id) {
   return oss.str();
 }
 
+class MissionParkInExecution : public ParkInExecution {
+ public:
+  bool Start(const std::string& parking_space_id,
+             const planning::PlanningCommand& input,
+             std::string* command_id) override {
+    planning::PlanningCommand command = input;
+    *command_id = BuildParkInCommandId(parking_space_id);
+    command.set_command_id(*command_id);
+    return MissionContext::Instance()->SendPlanningCommand(command);
+  }
+
+  BT::NodeStatus Poll(const std::string& command_id) override {
+    const auto command_status =
+        MissionContext::Instance()->GetCommandLifecycleStatus(command_id);
+    if (command_status.state == CommandLifecycleState::kFailed ||
+        command_status.state == CommandLifecycleState::kCancelled) {
+      AERROR << "ParkInNode: Command lifecycle failed: "
+             << command_status.reason;
+      return BT::NodeStatus::FAILURE;
+    }
+    return command_status.state == CommandLifecycleState::kCompleted
+               ? BT::NodeStatus::SUCCESS
+               : BT::NodeStatus::RUNNING;
+  }
+
+  bool Cancel(const std::string& command_id) override {
+    planning::PlanningCommand command;
+    command.set_command_id(command_id);
+    command.set_action(planning::COMMAND_CANCEL);
+    command.set_requested_scene(planning::SCENE_PARK_IN);
+    return MissionContext::Instance()->SendPlanningCommand(command);
+  }
+};
+
 }  // namespace
+
+ParkInNode::ParkInNode(const std::string& name, const BT::NodeConfig& config)
+    : ParkInNode(name, config, std::make_shared<MissionParkInExecution>()) {}
+
+ParkInNode::ParkInNode(const std::string& name, const BT::NodeConfig& config,
+                       std::shared_ptr<ParkInExecution> execution)
+    : BT::StatefulActionNode(name, config), execution_(std::move(execution)) {
+  if (!execution_) {
+    throw std::invalid_argument("ParkIn execution adapter is required");
+  }
+}
 
 BT::NodeStatus ParkInNode::onStart() {
   std::string parking_space_id;
@@ -46,8 +96,6 @@ BT::NodeStatus ParkInNode::onStart() {
   }
 
   planning::PlanningCommand command;
-  current_command_id_ = BuildParkInCommandId(parking_space_id);
-  command.set_command_id(current_command_id_);
   command.set_action(planning::COMMAND_ACTIVATE);
   command.set_requested_scene(planning::SCENE_PARK_IN);
   command.set_preemptible(false);
@@ -89,7 +137,8 @@ BT::NodeStatus ParkInNode::onStart() {
     *corner_polygon->add_point() = right_bottom_corner;
   }
 
-  if (!MissionContext::Instance()->SendPlanningCommand(command)) {
+  if (!execution_->Start(parking_space_id, command, &current_command_id_) ||
+      current_command_id_.empty()) {
     AERROR << "ParkInNode: Failed to submit task";
     current_command_id_.clear();
     return BT::NodeStatus::FAILURE;
@@ -109,19 +158,12 @@ BT::NodeStatus ParkInNode::onRunning() {
     return BT::NodeStatus::FAILURE;
   }
 
-  const auto command_status =
-      MissionContext::Instance()->GetCommandLifecycleStatus(
-          current_command_id_);
-  if (command_status.state == CommandLifecycleState::kFailed ||
-      command_status.state == CommandLifecycleState::kCancelled) {
-    AERROR << "ParkInNode: Command lifecycle failed: " << command_status.reason;
-    return BT::NodeStatus::FAILURE;
+  const auto status = execution_->Poll(current_command_id_);
+  if (status != BT::NodeStatus::RUNNING && status != BT::NodeStatus::SUCCESS &&
+      status != BT::NodeStatus::FAILURE) {
+    throw BT::RuntimeError("ParkIn execution adapter returned invalid status");
   }
-  if (command_status.state == CommandLifecycleState::kCompleted) {
-    return BT::NodeStatus::SUCCESS;
-  }
-
-  return BT::NodeStatus::RUNNING;
+  return status;
 }
 
 void ParkInNode::onHalted() {
@@ -136,11 +178,7 @@ void ParkInNode::onHalted() {
     return;
   }
 
-  planning::PlanningCommand command;
-  command.set_command_id(current_command_id_);
-  command.set_action(planning::COMMAND_CANCEL);
-  command.set_requested_scene(planning::SCENE_PARK_IN);
-  if (!MissionContext::Instance()->SendPlanningCommand(command)) {
+  if (!execution_->Cancel(current_command_id_)) {
     AERROR << "ParkInNode: Failed to submit cancellation";
   }
   current_command_id_.clear();

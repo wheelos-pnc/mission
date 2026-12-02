@@ -1,0 +1,608 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mission 调试台</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1020;--panel:#111a2c;--line:#243249;--text:#e8eef8;--muted:#91a0b8;--green:#34d399}
+*{box-sizing:border-box}
+body{margin:0;color:var(--text);background:var(--bg);font:13px/1.5 system-ui,sans-serif}
+header,.toolbar,.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header{padding:14px 20px;background:#0e1728;border-bottom:1px solid var(--line)}
+header strong{font-size:15px;margin-right:auto}.notice{color:#fbbf24}
+.pill{border:1px solid var(--line);border-radius:20px;padding:4px 10px}
+.toolbar{padding:10px 20px;background:#101a2b;border-bottom:1px solid var(--line)}
+button,input,select,textarea{font:inherit;color:var(--text);background:#18243a;border:1px solid #40516a;border-radius:6px;padding:7px}
+button{cursor:pointer}button:hover:not(:disabled){background:#22334f}button:disabled{opacity:.45;cursor:not-allowed}
+button.primary{background:#087f66;border-color:#0d9b7e}
+input,select{max-width:100%}textarea{width:100%;height:150px;resize:vertical;font:12px/1.5 monospace}
+.layout{display:grid;grid-template-columns:250px minmax(0,1fr) 340px;gap:14px;padding:14px;align-items:start}
+.panel{min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.panel-head{padding:12px 14px;border-bottom:1px solid var(--line);font-size:13px;font-weight:650}
+.panel-body{padding:14px}.stack{display:flex;flex-direction:column;gap:14px;min-width:0}
+.tree-panel{display:flex;flex-direction:column;height:calc(100vh - 156px);min-height:520px}
+.tree-meta{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 14px;border-bottom:1px solid var(--line)}
+.graph{flex:1;overflow:auto;min-height:300px;padding:16px;background-color:#0b1424;background-image:radial-gradient(#28364d 1px,transparent 1px);background-size:18px 18px}
+.graph ul{display:flex;justify-content:center;position:relative;margin:0;padding:24px 0 0;list-style:none;width:max-content;min-width:100%}
+.graph li{display:flex;flex-direction:column;align-items:center;position:relative;padding:0 6px}
+.graph li::before,.graph li::after{content:"";position:absolute;top:-12px;width:50%;height:12px;border-top:1px solid #65758b}
+.graph li::before{right:50%}.graph li::after{left:50%;border-left:1px solid #65758b}
+.graph li:first-child::before{border:0}.graph li:last-child::after{border-top:0}
+.graph li>ul::before{content:"";position:absolute;top:0;height:12px;border-left:1px solid #65758b}
+#runtime>ul{padding-top:0}#runtime>ul>li::before,#runtime>ul>li::after{display:none}
+.node{white-space:nowrap;min-width:118px;border:2px solid #64748b;text-align:left}
+.node small{display:block;color:var(--muted);font-size:11px}
+.node.RUNNING{background:#163965;box-shadow:0 0 0 3px #3b82f633}
+.node.control{font-size:12px;min-width:100px}
+.node.control.RUNNING{background:#18243a;box-shadow:none}
+.node.awaiting{border-color:#fbbf24;background:#493916}
+.node .node-state{color:inherit;font-weight:650}
+.active-summary{padding:10px 14px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.inspector{position:sticky;top:12px}
+.parameter-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.parameter-grid input{width:100%}
+[hidden]{display:none!important}
+button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid #c4b5fd;outline-offset:3px}
+.empty{padding:36px 12px;text-align:center;color:var(--muted)}
+#operationPhase,#operationNode{overflow-wrap:anywhere}
+#confirm{width:100%;margin-top:10px}
+#message{min-height:20px}
+.node.selected{outline:2px solid #c4b5fd;outline-offset:2px}
+.node.RUNNING{border-color:#3b82f6}.node.SUCCESS{border-color:#10b981}.node.FAILURE{border-color:#ef4444}.node.SKIPPED{border-color:#f59e0b}.node.awaiting{border-color:#fbbf24}
+label{display:block;color:var(--muted);margin:10px 0 5px}
+.muted{color:var(--muted);font-size:12px}.error{color:#fb7185;white-space:pre-wrap;overflow-wrap:anywhere}
+.events{max-height:260px;overflow:auto;font:12px/1.5 monospace}
+.event{border-bottom:1px solid var(--line);padding:7px 0;overflow-wrap:anywhere}
+pre{white-space:pre-wrap;overflow-wrap:anywhere}.legend{display:flex;gap:12px;flex-wrap:wrap}
+.legend span::before{content:"";display:inline-block;width:8px;height:8px;margin-right:5px;background:#64748b;border-radius:2px}
+.legend .running::before{background:#3b82f6}.legend .success::before{background:#10b981}.legend .failure::before{background:#ef4444}.legend .skipped::before{background:#f59e0b}.legend .awaiting::before{background:#fbbf24}
+@media(max-width:1200px){.layout{grid-template-columns:minmax(0,1fr) 320px}.task-panel{grid-column:1/-1}.task-panel textarea{height:80px}.tree-panel{height:650px}}
+@media(max-width:700px){header,.toolbar{padding:10px 12px}.layout{grid-template-columns:1fr;padding:8px;gap:8px}.inspector{position:static;grid-row:2}.tree-panel{height:450px;min-height:380px}}
+</style>
+</head>
+<body>
+<header><strong data-i18n="title">WheelOS Mission · 运行调试</strong><span class="notice" data-i18n="notice">隔离仿真 · 外部反馈为 mock</span><label for="language" data-i18n="language">语言</label><select id="language"><option value="zh">中文</option><option value="en">English</option></select><span id="connection" class="pill" role="status">未连接</span></header>
+<div class="toolbar">
+  <button id="run" class="primary" data-i18n="run">运行</button><button id="pause" data-i18n="pause">暂停 Tick</button><button id="tick" data-i18n="tick">单步 Tick</button><button id="stop" data-i18n="stop">停止树</button>
+  <span id="status" class="pill">未加载任务</span>
+</div>
+<main class="layout">
+  <section class="panel task-panel">
+    <div class="panel-head" data-i18n="taskEnvironment">任务与外部环境</div><div class="panel-body">
+    <label for="tasks" data-i18n="selectTask">选择已加载任务</label>
+    <select id="tasks" data-i18n-aria="taskName" aria-label="任务名称"></select>
+    <details><summary data-i18n="advanced">高级任务参数</summary>
+    <label for="request" data-i18n="request">MissionRequest 参数（ProtoJSON）</label>
+    <textarea id="request" spellcheck="false">{"missionId":"debug-1","waypoints":[{"name":"Station_A","pose":{"x":1,"y":0}},{"name":"Station_B","pose":{"x":2,"y":0}}]}</textarea>
+    </details>
+    <div class="row"><button id="load" class="primary" data-i18n="load">选择任务</button><button id="exportModel" data-i18n="export">下载节点模型 XML</button></div>
+    <p class="muted" data-i18n="workflow">1 加载任务 → 2 运行 → 3 确认节点结果</p>
+    <p class="muted" data-i18n="startupTrees">仅选择启动时加载的任务；修改任务 XML 后需重启服务。</p>
+    </div>
+  </section>
+  <section class="panel tree-panel">
+    <div class="panel-head">Behavior Tree Monitor <span class="muted" data-i18n="liveTree">· 实时执行结构</span></div>
+    <div class="active-summary"><div id="activeSummary" role="status"></div><button id="focusNode" data-i18n="focusNode">定位待确认节点</button></div>
+    <div class="tree-meta muted"><span data-i18n="treeHint">点击节点查看接口；复位节点的最近完成状态标为 last</span><span id="nodeCount">0 个节点</span></div>
+    <div id="runtime" class="graph" data-i18n-aria="treeAria" aria-label="行为树运行状态"></div>
+    <div class="panel-body legend muted"><span class="awaiting" data-i18n="awaiting">等待确认</span><span class="running">RUNNING</span><span class="success">SUCCESS</span><span class="failure">FAILURE</span><span class="skipped">SKIPPED</span><span>IDLE</span></div>
+  </section>
+  <aside class="stack inspector" id="inspector">
+    <section class="panel"><div class="panel-head" data-i18n="details">节点详情</div><div class="panel-body"><div id="properties" class="muted">选择运行树中的节点</div>
+    <div id="parameters" hidden>
+      <label data-i18n="goalParameters">目标坐标（下次加载生效）</label>
+      <div class="parameter-grid"><label>X<input id="goalX" type="number" step="any"></label><label>Y<input id="goalY" type="number" step="any"></label><label>Z<input id="goalZ" type="number" step="any"></label></div>
+      <button id="applyParameters" data-i18n="applyParameters">保存到任务参数</button>
+      <p class="muted" data-i18n="parameterNote">修改 MissionRequest 后重新加载任务；不会修改正在执行的节点。</p>
+    </div>
+    </div></section>
+    <section class="panel" id="operationPanel"><div class="panel-head" data-i18n="operation">节点操作</div><div class="panel-body">
+      <p id="operationNode" class="muted"></p><p id="operationPhase" role="status"></p>
+      <p id="selectionHint" class="muted"></p>
+      <label for="outcome" data-i18n="outcome">操作结果</label>
+      <select id="outcome"><option value="completed" data-i18n="completed">完成</option><option value="failed" data-i18n="failed">失败</option></select>
+      <button id="confirm" class="primary" data-i18n="confirm">确认结果</button>
+      <p class="muted" data-i18n="operationNote">反馈作用于实际 Mission 指令，不代表车辆运动或真实规划。</p>
+    </div></section>
+    <section class="panel"><div class="panel-head" data-i18n="results">操作结果</div><div class="panel-body"><div id="message" role="status"></div><p class="muted" data-i18n="pauseNote">暂停只停止 BT tick，不暂停已提交的外部命令；等待节点的墙钟仍会继续。</p></div></section>
+    <section class="panel"><div class="panel-head" data-i18n="events">状态变化事件</div><div class="panel-body"><div id="events" class="events"></div></div></section>
+  </aside>
+</main>
+<script>
+"use strict";
+const translations = {
+  zh: {
+    advanced:"高级任务参数", workflow:"1 加载任务 → 2 运行 → 3 确认节点结果",
+    focusNode:"定位待确认节点", goalParameters:"目标坐标（下次加载生效）", applyParameters:"保存到任务参数",
+    parameterNote:"修改 MissionRequest 后重新加载任务；不会修改正在执行的节点。",
+    parametersSaved:"参数已保存，请重新加载任务后运行。", invalidParameters:"请输入有效的有限数值，并检查 MissionRequest。",
+    selectionHint:"请选择待确认节点，或点击“定位待确认节点”。", awaiting:"等待确认", activeNodes:"当前运行",
+    idleTree:"选择任务并加载，随后点击运行。", noRunning:"当前没有运行节点", readOnly:"端口只读；此节点暂不支持参数编辑。",
+    operationPending:"正在提交，请勿重复操作", commandDone:"操作已提交", requestDirty:"任务参数已修改；请重新加载后运行。",
+    waitNode:"节点自行等待或执行；此节点没有手动结果适配器。",
+    editableGoal:"可编辑已绑定的目标坐标；保存后需重新加载。",
+    recoveryRequired:"任务失败后需要恢复处理；本调试页未提供恢复操作，可重启调试服务开始新会话。",
+    title:"WheelOS Mission · 运行调试", notice:"隔离仿真 · 外部反馈为 mock", language:"语言",
+    run:"运行", pause:"暂停 Tick", tick:"单步 Tick", stop:"停止树",
+    taskEnvironment:"任务配置", selectTask:"选择已加载任务", taskName:"任务名称",
+    request:"MissionRequest 参数（ProtoJSON）", load:"选择任务", export:"下载节点模型 XML",
+    startupTrees:"仅选择启动时加载的任务；修改任务 XML 后需重启服务。",
+    operation:"节点操作", outcome:"操作结果", completed:"完成", failed:"失败", confirm:"确认结果",
+    operationNote:"反馈作用于实际 Mission 指令，不代表车辆运动或真实规划。",
+    liveTree:"· 实时执行结构", treeHint:"点击节点查看接口；复位节点的最近完成状态标为 last",
+    treeAria:"行为树运行状态", details:"节点详情", events:"状态变化事件", results:"操作结果",
+    pauseNote:"暂停只停止 BT tick，不暂停已提交的外部命令；等待节点的墙钟仍会继续。",
+    disconnected:"未连接", connecting:"连接中", connected:"已连接", reconnecting:"连接断开，正在重连",
+    syncing:"同步中", stale:"数据已过期", noTask:"未加载任务", selectNode:"选择运行树中的节点",
+    noOperation:"当前没有可确认的节点", operationNode:"等待节点", admitting:"等待指令接收",
+    admission_submitted:"等待 Mission 消费接收", ready:"等待确认移动结果", result_submitting:"正在提交结果", applying:"等待 Mission 消费结果",
+    applied:"结果已被 Mission 消费", cancel_admitting:"等待取消指令", cancel_admission_submitted:"等待 Mission 消费取消接收",
+    cancel_result_submitting:"正在提交取消结果", cancelling:"等待 Mission 消费取消结果", cancelled:"取消已完成", error:"操作失败", stopping:"正在停止",
+    stepHint:" · 单步模式请继续 Tick", nodes:"个节点", tree:"树", current:"当前状态", last:"最近完成状态",
+    unbound:"未绑定", noPorts:"无可显示的端口", eventGap:"部分状态事件已丢失；显示当前快照",
+    invalidXml:'需要有效的 BTCPP_format="4" XML', noModel:"后端未返回 TreeNodesModel",
+    notConnected:"WebSocket 未连接", timeout:"请求超时；请检查当前状态，勿盲目重复操作",
+    disconnectedError:"连接断开", connectionFailed:"连接失败：检查服务及 Origin",
+    selectRequest:"请选择任务并填写 MissionRequest 对象", modelUnavailable:"尚未获取节点模型",
+    backendError:"后端错误", wrongPage:"页面必须通过 HTTP 或 HTTPS 从调试服务访问",
+    paused:"已暂停", auto:"运行中", confirmSent:"结果已提交",
+    storageError:"无法保存语言偏好",
+    staleOperation:"该操作已不再等待结果，请查看当前状态",
+    unsupportedOutcome:"不支持的操作结果", waitResult:"请等待已提交的结果被消费后再停止",
+    waitCancellation:"请等待取消完成后再运行",
+    noActive:"没有可用的当前 Mission 指令", waitAcceptance:"Mission 尚未消费指令接收",
+    feedbackTimeout:"等待 Mission 消费反馈超时", rejectedTask:"任务被 Mission 拒绝，请检查服务日志",
+    databaseBusy:"状态数据库繁忙，正在等待",
+    retireTask:"请先暂停并结束当前任务", loadFirst:"请先加载任务", finished:"任务已结束，请重新加载",
+    pauseFirst:"请先暂停自动运行", pendingStop:"请等待指令接收后再停止", requestFailed:"请求失败"
+  },
+  en: {
+    advanced:"Advanced task parameters", workflow:"1 Load task → 2 Run → 3 Confirm node result",
+    focusNode:"Focus pending node", goalParameters:"Goal coordinates (next load)", applyParameters:"Save task parameters",
+    parameterNote:"Reload the task after editing MissionRequest; running nodes are not changed.",
+    parametersSaved:"Parameters saved. Reload the task before running.", invalidParameters:"Enter finite numbers and check MissionRequest.",
+    selectionHint:"Select the pending node or use Focus pending node.", awaiting:"Awaiting confirmation", activeNodes:"Running now",
+    idleTree:"Select and load a task, then run it.", noRunning:"No nodes running", readOnly:"Read-only ports; parameter editing is not supported for this node.",
+    operationPending:"Submitting; do not repeat", commandDone:"Command accepted", requestDirty:"Task parameters changed; reload before running.",
+    waitNode:"This node runs or waits on its own; no manual result adapter is available.",
+    editableGoal:"Edit the bound goal coordinates, then save and reload.",
+    recoveryRequired:"Failure requires recovery. Recovery controls are not available here; restart the debug service for a new session.",
+    title:"WheelOS Mission · Debug", notice:"Isolated simulation · external feedback mocked", language:"Language",
+    run:"Run", pause:"Pause ticks", tick:"Single tick", stop:"Stop tree",
+    taskEnvironment:"Task setup", selectTask:"Select a preloaded task", taskName:"Task name",
+    request:"MissionRequest parameters (ProtoJSON)", load:"Load task", export:"Download node model XML",
+    startupTrees:"Only startup-loaded tasks are available; restart after changing task XML.",
+    operation:"Node operation", outcome:"Operation result", completed:"Complete", failed:"Fail", confirm:"Confirm result",
+    operationNote:"Feedback applies to the actual Mission directive; it is not vehicle motion or real planning.",
+    liveTree:"· live execution", treeHint:"Select a node for ports; last marks a reset node's latest terminal state",
+    treeAria:"Behavior tree execution status", details:"Node details", events:"Status transitions", results:"Operation result",
+    pauseNote:"Pause stops BT ticks, not submitted commands; wait nodes use a running wall clock.",
+    disconnected:"Disconnected", connecting:"Connecting", connected:"Connected", reconnecting:"Disconnected, reconnecting",
+    syncing:"Synchronizing", stale:"Data is stale", noTask:"No task loaded", selectNode:"Select a node in the running tree",
+    noOperation:"No node awaiting confirmation", operationNode:"Waiting node", admitting:"Waiting for directive admission",
+    admission_submitted:"Waiting for Mission to consume admission", ready:"Waiting for movement result", result_submitting:"Submitting result", applying:"Waiting for Mission to consume result",
+    applied:"Result consumed by Mission", cancel_admitting:"Waiting for cancellation directive", cancel_admission_submitted:"Waiting for Mission to consume cancellation admission",
+    cancel_result_submitting:"Submitting cancellation", cancelling:"Waiting for Mission to consume cancellation", cancelled:"Cancellation complete", error:"Operation failed", stopping:"Stopping",
+    stepHint:" · single-step mode: tick to continue", nodes:"nodes", tree:"Tree", current:"Current state", last:"Last terminal state",
+    unbound:"unbound", noPorts:"No ports to display", eventGap:"Some transition events were lost; showing current snapshot",
+    invalidXml:'Expected valid BTCPP_format="4" XML', noModel:"Server did not return TreeNodesModel",
+    notConnected:"WebSocket is not connected", timeout:"Request timed out; inspect current state before retrying",
+    disconnectedError:"Connection closed", connectionFailed:"Connection failed: check service and Origin",
+    selectRequest:"Select a task and enter a MissionRequest object", modelUnavailable:"Node model is not available",
+    backendError:"Backend error", wrongPage:"Open the debug page over HTTP or HTTPS",
+    paused:"Paused", auto:"Running", confirmSent:"Result submitted",
+    storageError:"Language preference could not be saved",
+    staleOperation:"This operation is no longer awaiting a result; inspect the current state",
+    unsupportedOutcome:"Unsupported operation result", waitResult:"Wait for the submitted result before stopping",
+    waitCancellation:"Wait for cancellation before running",
+    noActive:"No active Mission directive is available", waitAcceptance:"Mission has not yet consumed planning acceptance",
+    feedbackTimeout:"Timed out waiting for Mission to consume feedback", rejectedTask:"Mission rejected the task; inspect service logs",
+    databaseBusy:"State database busy; waiting",
+    retireTask:"Pause and retire the current task first", loadFirst:"Load a task first", finished:"Task finished; load it again",
+    pauseFirst:"Pause automatic ticking first", pendingStop:"Wait for directive admission before stopping", requestFailed:"Request failed"
+  }
+};
+const $ = id => document.getElementById(id);
+let language = navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en";
+try { language = localStorage.getItem("mission-debug-language") || language; }
+catch (error) { if (error.name !== "SecurityError") throw error; }
+if (!translations[language]) language = "en";
+const t = key => translations[language][key] || key;
+const backendErrors = {
+  "The selected operation is no longer awaiting a result":"staleOperation",
+  "The selected command is no longer active":"staleOperation",
+  "Unsupported operation result":"unsupportedOutcome",
+  "Wait for the submitted result before stopping":"waitResult",
+  "Wait for cancellation before running":"waitCancellation",
+  "No active Mission directive is available for mock feedback":"noActive",
+  "Mission has not yet consumed planning acceptance":"waitAcceptance",
+  "Timed out waiting for Mission to consume feedback":"feedbackTimeout",
+  "Mission rejected the task request; inspect Mission logs":"rejectedTask",
+  "Invalid BTCPP_format=4 XML":"invalidXml", "Missing TreeNodesModel":"noModel",
+  "WebSocket is not connected":"notConnected", "Request timed out":"timeout",
+  "Connection closed":"disconnectedError", "Connection failed":"connectionFailed",
+  "Invalid task or MissionRequest":"selectRequest", "Node model unavailable":"modelUnavailable",
+  "Invalid page protocol":"wrongPage", "Language storage unavailable":"storageError",
+  "Pause and retire the active task before selecting another":"retireTask",
+  "Load or reset a tree before running":"loadFirst",
+  "No task is loaded":"loadFirst", "The task is already finished":"finished",
+  "Pause automatic ticking before stepping":"pauseFirst",
+  "Wait for the pending planning directive to be acknowledged before stopping":"pendingStop",
+  "Request failed":"requestFailed", "Invalid parameters":"invalidParameters"
+};
+function translateError(text) {
+  if (text.includes("database is locked")) return t("databaseBusy");
+  return backendErrors[text] ? t(backendErrors[text]) : `${t("backendError")}: ${text}`;
+}
+let socket = null, nextId = 0, models = new Map(), modelXml = "";
+let revision = 0, sequence = 0, eventSequence = 0, snapshotVersion = 0, lastStates = new Map(), selectedUid = "";
+let connectionKey = "disconnected", ready = false, lastSnapshot = null, lastError = "";
+let reconnectTimer = null, reconnectDelay = 1000, confirmationPending = false;
+let commandPending = false, requestDirty = false, parameterBinding = "";
+let focusedCommand = "", lastNotice = "";
+const pending = new Map();
+function setConnected(value, key) {
+  ready = value; connectionKey = key;
+  $("connection").textContent = t(key);
+  updateControls();
+  renderOperation(lastSnapshot);
+}
+function updateControls() {
+  const snapshot = lastSnapshot;
+  const loaded = snapshot && snapshot.xml;
+  const terminal = snapshot && ["SUCCESS","FAILURE"].includes(snapshot.tree_status);
+  const operation = snapshot && snapshot.operation;
+  const cancelling = operation && (operation.stop_requested ||
+    ["cancel_admitting","cancel_admission_submitted","cancel_result_submitting","cancelling"].includes(operation.phase));
+  const blocked = !ready || commandPending;
+  $("load").disabled = blocked || !snapshot || !snapshot.can_load || !$("tasks").value;
+  $("tasks").disabled = blocked || !snapshot || !snapshot.can_load;
+  $("request").disabled = blocked || !snapshot || !snapshot.can_load;
+  $("exportModel").disabled = blocked || !modelXml;
+  $("run").disabled = blocked || !loaded || terminal || snapshot.running || cancelling || requestDirty;
+  $("pause").disabled = blocked || !snapshot || !snapshot.running;
+  $("tick").disabled = blocked || !loaded || terminal || snapshot.running || cancelling || requestDirty;
+  $("stop").disabled = blocked || !loaded || terminal || cancelling ||
+    (snapshot.tree_status === "IDLE" && !operation) ||
+    (operation && operation.phase === "cancelled") ||
+    (operation && ["result_submitting","applying"].includes(operation.phase));
+  $("applyParameters").disabled = blocked || !snapshot || !snapshot.can_load;
+  for (const axis of ["X","Y","Z"]) $("goal" + axis).disabled = $("applyParameters").disabled;
+  $("focusNode").disabled = !ready || !operation || !["ready","admitting","admission_submitted"].includes(operation.phase);
+  $("run").title = !loaded ? t("loadFirst") : requestDirty ? t("requestDirty") : t("run");
+  $("load").title = snapshot && !snapshot.can_load ? t("retireTask") : t("load");
+  $("tick").title = snapshot && snapshot.running ? t("pauseFirst") : t("tick");
+}
+function rejectPending(reason) {
+  for (const entry of pending.values()) {
+    clearTimeout(entry.timeout);
+    entry.reject(new Error(reason));
+  }
+  pending.clear();
+}
+function message(text) {
+  lastError = text; lastNotice = "";
+  $("message").className = text ? "error" : "";
+  $("message").textContent = text ? translateError(text) : "";
+}
+function notice(key) {
+  lastError = ""; lastNotice = key;
+  $("message").className = "";
+  $("message").textContent = t(key);
+}
+function setLanguage(value) {
+  language = value; document.documentElement.lang = value === "zh" ? "zh-CN" : "en";
+  document.title = t("title");
+  $("language").value = value;
+  document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
+  document.querySelectorAll("[data-i18n-aria]").forEach(el => el.setAttribute("aria-label", t(el.dataset.i18nAria)));
+  $("connection").textContent = t(connectionKey);
+  if (lastSnapshot) renderSnapshot(lastSnapshot);
+  else { $("status").textContent = t("noTask"); $("nodeCount").textContent = `0 ${t("nodes")}`; renderOperation(null); }
+  if (!ready && lastSnapshot) $("status").textContent = t("stale");
+  if (!selectedUid) $("properties").textContent = t("selectNode");
+  if (lastError) message(lastError);
+  else if (lastNotice) notice(lastNotice);
+  updateControls();
+}
+function parseXml(text) {
+  const parsed = new DOMParser().parseFromString(text, "application/xml");
+  if (parsed.querySelector("parsererror") || parsed.documentElement.tagName !== "root" ||
+      parsed.documentElement.getAttribute("BTCPP_format") !== "4") {
+    throw new Error("Invalid BTCPP_format=4 XML");
+  }
+  return parsed;
+}
+function registration(node) {
+  if (node.tagName === "SubTree") return "SubTree: " + (node.getAttribute("ID") || "");
+  return ["Action","Condition","Control","Decorator"].includes(node.tagName) ?
+    node.getAttribute("ID") : node.tagName;
+}
+function renderModels(text) {
+  const root = parseXml(text).querySelector("TreeNodesModel");
+  if (!root) throw new Error("Missing TreeNodesModel");
+  modelXml = text;
+  models = new Map(Array.from(root.children).map(x => [x.getAttribute("ID"), x]));
+}
+function inspect(node, state) {
+  const properties = $("properties");
+  properties.replaceChildren();
+  const title = document.createElement("strong"), details = document.createElement("pre");
+  const id = registration(node), uid = node.getAttribute("_uid") || "";
+  title.textContent = `${id} #${uid} · ${state || "IDLE"}`;
+  const model = models.get(id);
+  const ports = model ? Array.from(model.children).map(port => {
+    const name = port.getAttribute("name") || "";
+    return `${port.tagName} ${name}: ${node.getAttribute(name) || "(" + t("unbound") + ")"}`;
+  }) : [];
+  details.textContent = ports.length ? ports.join("\n") : t("noPorts");
+  properties.append(title, details);
+  const binding = id === "MoveTo" && /^\{([^{}]+)\}$/.exec(node.getAttribute("goal") || "");
+  const help = document.createElement("p"); help.textContent = t(binding ? "editableGoal" : "readOnly"); properties.append(help);
+  const previousBinding = parameterBinding;
+  parameterBinding = binding ? binding[1] : "";
+  $("parameters").hidden = !parameterBinding;
+  if (parameterBinding && previousBinding !== parameterBinding) fillParameters();
+  renderOperation(lastSnapshot);
+}
+function fillParameters() {
+  try {
+    const mission = JSON.parse($("request").value);
+    const waypoint = (mission.waypoints || []).find(item => item.name === parameterBinding);
+    for (const axis of ["X","Y","Z"]) $("goal" + axis).value = waypoint && waypoint.pose ? waypoint.pose[axis.toLowerCase()] ?? 0 : 0;
+  } catch (error) { message("Invalid task or MissionRequest"); }
+}
+function draw(node, parent, states) {
+  const li = document.createElement("li"), button = document.createElement("button");
+  const uid = node.getAttribute("_uid"), state = uid && states.get(uid);
+  const last = uid && state === "IDLE" && lastStates.get(uid);
+  button.className = "node" + (uid === selectedUid ? " selected" : "") +
+    (last || state ? " " + (last || state) : "");
+  if (node.children.length) button.classList.add("control");
+  button.dataset.uid = uid;
+  const awaiting = lastSnapshot && lastSnapshot.operation && String(lastSnapshot.operation.uid) === uid && lastSnapshot.operation.phase === "ready";
+  if (awaiting) button.classList.add("awaiting");
+  const name = document.createElement("span"), badge = document.createElement("small");
+  name.textContent = registration(node) + (uid ? " #" + uid : "");
+  badge.className = "node-state"; badge.textContent = awaiting ? t("awaiting") : last ? `last ${last}` : state || "IDLE";
+  button.append(name, badge);
+  button.title = `${t("current")}: ${state || "IDLE"}` + (last ? `; ${t("last")}: ${last}` : "");
+  button.setAttribute("aria-pressed", uid === selectedUid ? "true" : "false");
+  button.onclick = () => {
+    selectedUid = uid;
+    document.querySelectorAll("#runtime .node.selected").forEach(selected => {
+      selected.classList.remove("selected"); selected.setAttribute("aria-pressed", "false");
+    });
+    button.classList.add("selected"); button.setAttribute("aria-pressed", "true");
+    inspect(node, state);
+  };
+  if (uid === selectedUid) inspect(node, state);
+  li.append(button);
+  if (node.children.length) {
+    const children = document.createElement("ul");
+    for (const child of node.children) draw(child, children, states);
+    li.append(children);
+  }
+  parent.append(li);
+}
+function focusPending() {
+  const operation = lastSnapshot && lastSnapshot.operation;
+  if (!operation) return;
+  const button = $("runtime").querySelector(`[data-uid="${operation.uid}"]`);
+  if (button) { button.click(); button.scrollIntoView({block:"nearest", inline:"center"}); button.focus({preventScroll:true}); }
+}
+function addEvent(text) {
+  const event = document.createElement("div");
+  event.className = "event"; event.textContent = text;
+  $("events").prepend(event);
+  while ($("events").children.length > 100) $("events").lastChild.remove();
+}
+function renderSnapshot(snapshot, transitions = []) {
+  if (snapshot.revision < revision ||
+      (snapshot.revision !== revision && snapshot.version < snapshotVersion)) return;
+  if (snapshot.revision !== revision) {
+    revision = snapshot.revision; sequence = 0; eventSequence = 0;
+    selectedUid = ""; parameterBinding = ""; focusedCommand = ""; lastStates.clear(); $("events").replaceChildren();
+    $("parameters").hidden = true;
+    $("properties").textContent = t("selectNode");
+  }
+  for (const event of transitions) {
+    if (event.sequence <= eventSequence) continue;
+    if (event.sequence !== eventSequence + 1) {
+      lastStates.clear();
+      addEvent(t("eventGap"));
+    }
+    eventSequence = event.sequence;
+    addEvent(`#${event.sequence} · ${event.elapsed_ns} ns · #${event.uid} ${event.previous} → ${event.current}`);
+    if (event.current === "SUCCESS" || event.current === "FAILURE") lastStates.set(String(event.uid), event.current);
+    else if (event.current === "RUNNING") lastStates.delete(String(event.uid));
+  }
+  if (snapshot.version < snapshotVersion || snapshot.sequence < sequence) return;
+  snapshotVersion = snapshot.version;
+  lastSnapshot = snapshot;
+  if (!snapshot.operation || snapshot.operation.phase !== "ready") confirmationPending = false;
+  sequence = snapshot.sequence;
+  $("status").textContent = `${t("tree")} ${revision} · ${snapshot.tree_status} · ${t(snapshot.running ? "auto" : "paused")}`;
+  $("nodeCount").textContent = `${snapshot.nodes.length} ${t("nodes")}`;
+  const active = snapshot.nodes.filter(node => node.status === "RUNNING");
+  $("activeSummary").textContent = !snapshot.xml ? t("idleTree") : active.length ?
+    `${t("activeNodes")}: ${active.map(node => node.path).join(" → ")}` : t("noRunning");
+  if (snapshot.recovery_required) $("activeSummary").textContent += ` · ${t("recoveryRequired")}`;
+  updateControls();
+  renderOperation(snapshot);
+  const key = JSON.stringify([snapshot.revision,snapshot.nodes.map(node => node.status),Array.from(lastStates),snapshot.operation && snapshot.operation.phase,language]);
+  if ($("runtime").dataset.renderKey === key) return;
+  $("runtime").dataset.renderKey = key;
+  $("runtime").replaceChildren();
+  if (!snapshot.xml) {
+    const empty = document.createElement("p"); empty.className = "empty"; empty.textContent = t("idleTree"); $("runtime").append(empty); return;
+  }
+  const runtime = parseXml(snapshot.xml), states = new Map(snapshot.nodes.map(n => [String(n.uid), n.status]));
+  for (const tree of Array.from(runtime.documentElement.children).filter(x => x.tagName === "BehaviorTree")) {
+    for (const root of tree.children) {
+      const ul = document.createElement("ul"); draw(root, ul, states); $("runtime").append(ul);
+    }
+  }
+  const operation = snapshot.operation;
+  if (operation && operation.phase === "ready" && focusedCommand !== operation.command_id) {
+    focusedCommand = operation.command_id; focusPending();
+  }
+}
+function renderOperation(snapshot) {
+  const operation = snapshot && snapshot.operation;
+  const selected = operation && String(operation.uid) === selectedUid;
+  $("outcome").disabled = !ready || commandPending || !selected || operation.phase !== "ready" || operation.stop_requested || confirmationPending;
+  $("confirm").disabled = $("outcome").disabled;
+  if (!operation) {
+    $("operationNode").textContent = t("noOperation");
+    $("operationPhase").textContent = "";
+    $("selectionHint").textContent = selectedUid ? t("waitNode") : t("selectNode");
+    return;
+  }
+  const node = snapshot.nodes.find(item => item.uid === operation.uid);
+  $("operationNode").textContent = `${t("operationNode")}: ${node ? node.path : "#" + operation.uid}`;
+  let phase = operation.stop_requested ? t("stopping") : t(operation.phase);
+  if (operation.phase === "applied" && !snapshot.running) phase += t("stepHint");
+  if (operation.error) phase += `: ${translateError(operation.error)}`;
+  $("operationPhase").textContent = phase;
+  $("selectionHint").textContent = selected ? "" : t("selectionHint");
+}
+function request(type, extra = {}) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error("WebSocket is not connected"));
+  const id = String(++nextId);
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => { pending.delete(id); reject(new Error("Request timed out")); }, 5000);
+    pending.set(id, {resolve, reject, timeout});
+    try { socket.send(JSON.stringify({id, type, ...extra})); }
+    catch (error) { clearTimeout(timeout); pending.delete(id); reject(error); }
+  });
+}
+function connect() {
+  clearTimeout(reconnectTimer); reconnectTimer = null;
+  setConnected(false, "connecting");
+  $("status").textContent = t("stale");
+  let current;
+  try { current = new WebSocket(defaultWebSocketUrl(location)); } catch (error) {
+    setConnected(false, "disconnected"); message(error.message); return;
+  }
+  socket = current;
+  current.onopen = async () => {
+    if (current !== socket) return;
+    setConnected(false, "syncing");
+    revision = 0; sequence = 0; eventSequence = 0; snapshotVersion = 0; lastStates.clear();
+    selectedUid = ""; focusedCommand = ""; $("runtime").dataset.renderKey = ""; $("events").replaceChildren();
+    $("properties").textContent = t("selectNode");
+    modelXml = ""; models.clear();
+    try {
+      const model = await request("model"); renderModels(model.xml);
+      const tasks = await request("tasks");
+      const selectedTask = $("tasks").value;
+      $("tasks").replaceChildren(...tasks.tasks.map(name => {
+        const option = document.createElement("option"); option.value = name; option.textContent = name; return option;
+      }));
+      if (tasks.tasks.includes(selectedTask)) $("tasks").value = selectedTask;
+      const state = await request("snapshot"); renderSnapshot(state.snapshot);
+      if (current === socket) { reconnectDelay = 1000; setConnected(true, "connected"); message(""); }
+    } catch (error) { if (current === socket) { message(error.message); current.close(); } }
+  };
+  current.onmessage = event => {
+    if (current !== socket) return;
+    try {
+      const data = JSON.parse(event.data);
+      if (data.type === "update") { renderSnapshot(data.snapshot, data.transitions || []); if (data.error) message(data.error); }
+      else if (pending.has(data.id)) {
+        const entry = pending.get(data.id); clearTimeout(entry.timeout); pending.delete(data.id);
+        if (data.ok) entry.resolve(data); else entry.reject(new Error(data.error || "Request failed"));
+      } else if (data.error) message(data.error);
+    } catch (error) { message(error.message); }
+  };
+  current.onclose = () => {
+    if (current !== socket) return;
+    confirmationPending = false;
+    setConnected(false, "reconnecting");
+    $("status").textContent = t("stale");
+    rejectPending("Connection closed");
+    reconnectTimer = setTimeout(connect, reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+  };
+  current.onerror = () => {
+    if (current === socket) message("Connection failed");
+  };
+}
+async function command(type, extra) {
+  if (commandPending) return;
+  commandPending = true; updateControls(); renderOperation(lastSnapshot);
+  try {
+    const result = await request(type, extra);
+    if (type === "load") { requestDirty = false; parameterBinding = ""; }
+    if (result.snapshot) renderSnapshot(result.snapshot);
+    else { const state = await request("snapshot"); renderSnapshot(state.snapshot); }
+    notice("commandDone");
+  } catch (error) { message(error.message); }
+  finally { commandPending = false; updateControls(); renderOperation(lastSnapshot); }
+}
+function defaultWebSocketUrl(page) {
+  if (page.protocol !== "http:" && page.protocol !== "https:") throw new Error("Invalid page protocol");
+  return `${page.protocol === "https:" ? "wss" : "ws"}://${page.host}/mission`;
+}
+$("language").onchange = () => {
+  setLanguage($("language").value);
+  try { localStorage.setItem("mission-debug-language", language); }
+  catch (error) {
+    if (error.name !== "SecurityError" && error.name !== "QuotaExceededError") throw error;
+    message("Language storage unavailable");
+  }
+};
+$("load").onclick = () => {
+  try {
+    const mission = JSON.parse($("request").value);
+    if (!mission || Array.isArray(mission) || typeof mission !== "object" || !$("tasks").value) throw new Error("Invalid task or MissionRequest");
+    mission.taskName = $("tasks").value;
+    command("load", {mission});
+  } catch (error) { message(error.message); }
+};
+$("tasks").onchange = () => { requestDirty = true; updateControls(); };
+$("request").oninput = () => { requestDirty = true; fillParameters(); updateControls(); notice("requestDirty"); };
+$("focusNode").onclick = focusPending;
+$("applyParameters").onclick = () => {
+  try {
+    const mission = JSON.parse($("request").value);
+    const pose = {};
+    for (const axis of ["X","Y","Z"]) {
+      const input = $("goal" + axis);
+      if (!input.value.trim() || !Number.isFinite(input.valueAsNumber)) throw new Error("Invalid parameters");
+      pose[axis.toLowerCase()] = input.valueAsNumber;
+    }
+    if (!parameterBinding || !Array.isArray(mission.waypoints)) throw new Error("Invalid parameters");
+    const waypoint = mission.waypoints.find(item => item.name === parameterBinding);
+    if (!waypoint) throw new Error("Invalid parameters");
+    waypoint.pose = {...waypoint.pose, ...pose};
+    $("request").value = JSON.stringify(mission, null, 2);
+    requestDirty = true; updateControls(); notice("parametersSaved");
+  } catch (error) { message("Invalid parameters"); }
+};
+for (const type of ["run","pause","tick","stop"]) $(type).onclick = () => command(type);
+$("confirm").onclick = async () => {
+  const operation = lastSnapshot && lastSnapshot.operation;
+  if (!ready || !operation || String(operation.uid) !== selectedUid || operation.phase !== "ready" || confirmationPending) return;
+  confirmationPending = true; renderOperation(lastSnapshot);
+  try {
+    await request("confirm", {revision:operation.revision, uid:operation.uid, command_id:operation.command_id, outcome:$("outcome").value});
+    notice("confirmSent");
+  } catch (error) {
+    confirmationPending = false; renderOperation(lastSnapshot); message(error.message);
+  }
+};
+$("exportModel").onclick = () => {
+  if (!modelXml) return message("Node model unavailable");
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([modelXml], {type:"application/xml"}));
+  link.download = "TreeNodesModel.xml"; link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 0);
+};
+setLanguage(language);
+setConnected(false, "disconnected");
+connect();
+</script>
+</body>
+</html>

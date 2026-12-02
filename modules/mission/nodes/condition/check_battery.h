@@ -17,23 +17,34 @@
 
 #pragma once
 
-#include "behaviortree_cpp/behavior_tree.h"
+#include <memory>
+#include <string>
 
-#include "modules/mission/common/mission_context.h"
+#include "behaviortree_cpp/behavior_tree.h"
 
 namespace apollo {
 namespace mission {
 
+class BatteryReading {
+ public:
+  virtual ~BatteryReading() = default;
+  virtual bool Read(double* percentage) = 0;
+};
+
 class CheckBatteryNode : public BT::ConditionNode {
  public:
-  CheckBatteryNode(const std::string& name, const BT::NodeConfig& config)
-      : BT::ConditionNode(name, config) {}
+  CheckBatteryNode(const std::string& name, const BT::NodeConfig& config);
+  CheckBatteryNode(const std::string& name, const BT::NodeConfig& config,
+                   std::shared_ptr<BatteryReading> reading);
 
   static BT::PortsList providedPorts() {
     return {BT::InputPort<double>("min_percentage")};
   }
 
   BT::NodeStatus tick() override;
+
+ private:
+  std::shared_ptr<BatteryReading> reading_;
 };
 
 }  // namespace mission

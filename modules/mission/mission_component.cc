@@ -18,13 +18,20 @@
 #include "modules/mission/mission_component.h"
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
+#include <memory>
+#include <string>
 #include <utility>
+#include <vector>
+
+#include "behaviortree_cpp/xml_parsing.h"
+#include "execution_state/flags.h"
 
 #include "cyber/common/global_data.h"
 #include "cyber/timer/timing_wheel.h"
 #include "modules/common/adapters/adapter_gflags.h"
-#include "execution_state/flags.h"
+#include "modules/mission/common/bt_plugin_registry.h"
 #include "modules/mission/common/mission_context.h"
 #include "modules/mission/common/mission_request_contract.h"
 #include "modules/mission/nodes/action/charge_node.h"
@@ -33,6 +40,7 @@
 #include "modules/mission/nodes/action/send_pad_node.h"
 #include "modules/mission/nodes/action/station_wait_node.h"
 #include "modules/mission/nodes/condition/check_battery.h"
+#include "modules/mission/nodes/condition/request_evidence_gate.h"
 
 namespace apollo {
 namespace mission {
@@ -44,6 +52,38 @@ using apollo::planning::MissionDirective;
 using apollo::planning::PadMessage;
 
 namespace {
+
+class MissionStatusLogger : public BT::StatusChangeLogger {
+ public:
+  MissionStatusLogger(BT::TreeNode* root, std::mutex* mutex, uint64_t* sequence,
+                      std::vector<MissionNodeTransition>* transitions)
+      : BT::StatusChangeLogger(root),
+        mutex_(mutex),
+        sequence_(sequence),
+        transitions_(transitions) {
+    setTimestampType(BT::TimestampType::relative);
+  }
+
+  void callback(BT::Duration timestamp, const BT::TreeNode& node,
+                BT::NodeStatus previous, BT::NodeStatus current) override {
+    std::lock_guard<std::mutex> lock(*mutex_);
+    ++*sequence_;
+    if (transitions_->size() == 1024) {
+      transitions_->erase(transitions_->begin());
+    }
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(timestamp).count();
+    transitions_->push_back(
+        {*sequence_, node.UID(), elapsed, previous, current});
+  }
+
+  void flush() override {}
+
+ private:
+  std::mutex* mutex_;
+  uint64_t* sequence_;
+  std::vector<MissionNodeTransition>* transitions_;
+};
 
 MissionCommandState ToProtoCommandState(CommandLifecycleState state) {
   switch (state) {
@@ -165,8 +205,15 @@ bool MissionComponent::RegisterBehaviorNodes() {
     factory_.registerNodeType<CheckBatteryNode>("CheckBattery");
     factory_.registerNodeType<ChargeNode>("Charge");
     factory_.registerNodeType<SendPadNode>("SendPad");
+    factory_.registerNodeType<RequestEvidenceGate>(
+        "RequestCommitted", RequestEvidenceKind::kCommitted);
+    factory_.registerNodeType<RequestEvidenceGate>(
+        "RequestAccepted", RequestEvidenceKind::kAccepted);
+    for (const auto& plugin : mission_config_.bt_plugin_path()) {
+      RegisterBtPlugin(factory_, plugin);
+    }
   } catch (const std::exception& e) {
-    AERROR << "Exception registering native nodes: " << e.what();
+    AERROR << "Exception registering BT nodes or plugins: " << e.what();
     return false;
   }
 
@@ -266,9 +313,7 @@ bool MissionComponent::Proc(const std::shared_ptr<MissionRequest>& request) {
     if (result.outcome() == MISSION_REQUEST_REJECTED) {
       AERROR << "Mission typed request rejected: " << result.reason();
     }
-    PublishMissionRuntimeStatus(tree_.rootNode() != nullptr
-                                    ? tree_.rootNode()->status()
-                                    : BT::NodeStatus::IDLE);
+    PublishMissionRuntimeStatus(tree_status_);
     return result.outcome() != MISSION_REQUEST_REJECTED;
   }
   if (auto rejected = RejectUnavailableTypedRequest(*request)) {
@@ -280,9 +325,7 @@ bool MissionComponent::Proc(const std::shared_ptr<MissionRequest>& request) {
     }
     last_request_result_.CopyFrom(*rejected);
     AERROR << "Mission typed request rejected: " << rejected->reason();
-    PublishMissionRuntimeStatus(tree_.rootNode() != nullptr
-                                    ? tree_.rootNode()->status()
-                                    : BT::NodeStatus::IDLE);
+    PublishMissionRuntimeStatus(tree_status_);
     return false;
   }
 
@@ -297,10 +340,7 @@ bool MissionComponent::Proc(const std::shared_ptr<MissionRequest>& request) {
 
   // 2. Check for duplicate requests
   std::string current_id = MissionContext::Instance()->GetCurrentMissionId();
-  bool is_running = false;
-  if (tree_.rootNode()) {
-    is_running = (tree_.rootNode()->status() == BT::NodeStatus::RUNNING);
-  }
+  const bool is_running = tree_status_ == BT::NodeStatus::RUNNING;
 
   if (incoming_id == current_id && is_running) {
     if (fingerprint == legacy_request_fingerprint_) {
@@ -367,9 +407,20 @@ bool MissionComponent::Proc(const std::shared_ptr<MissionRequest>& request) {
     tree_.haltTree();
     AINFO << "Previous tree halted.";
   }
+  tree_logger_.reset();
   MissionContext::Instance()->SetCurrentMissionId(incoming_id);
   MissionContext::Instance()->SetCurrentTaskName(request->task_name());
   tree_ = std::move(candidate);
+  tree_status_ = BT::NodeStatus::IDLE;
+  {
+    std::lock_guard<std::mutex> transitions_lock(transitions_mutex_);
+    transitions_.clear();
+    transition_sequence_ = 0;
+  }
+  ++tree_revision_;
+  tree_logger_ = std::make_unique<MissionStatusLogger>(
+      tree_.rootNode(), &transitions_mutex_, &transition_sequence_,
+      &transitions_);
   legacy_request_fingerprint_ = fingerprint;
   AINFO << "Instantiated tree: " << task_name;
   return true;
@@ -377,12 +428,19 @@ bool MissionComponent::Proc(const std::shared_ptr<MissionRequest>& request) {
 
 void MissionComponent::OnTimer() {
   std::lock_guard<std::mutex> lock(mutex_);
+  std::string error;
+  if (!TickLocked(false, &error) && !error.empty()) {
+    AERROR_EVERY(10) << error;
+  }
+}
 
+bool MissionComponent::TickLocked(bool force, std::string* error) {
   if (!MissionContext::Instance()->PollExecutionState()) {
-    AERROR_EVERY(10) << "Mission execution-state synchronization unavailable; "
-                        "behavior tree is not ticked";
+    *error =
+        "Mission execution-state synchronization unavailable; "
+        "behavior tree is not ticked";
     PublishMissionRuntimeStatus(BT::NodeStatus::IDLE);
-    return;
+    return false;
   }
   if (last_request_result_.has_identity()) {
     MissionRequestResult current_result;
@@ -394,20 +452,41 @@ void MissionComponent::OnTimer() {
 
   if (!tree_.rootNode()) {
     PublishMissionRuntimeStatus(BT::NodeStatus::IDLE);
-    return;
+    if (force) {
+      *error = "No task is loaded";
+      return false;
+    }
+    return true;
   }
 
+  if (!tick_enabled_ && !force) {
+    PublishMissionRuntimeStatus(tree_status_);
+    return true;
+  }
   // If the task has already ended (successfully or unsuccessfully), do not tick
   // again and wait for a new task.
-  BT::NodeStatus prev_status = tree_.rootNode()->status();
-  if (prev_status == BT::NodeStatus::SUCCESS ||
-      prev_status == BT::NodeStatus::FAILURE) {
-    PublishMissionRuntimeStatus(prev_status);
-    return;
+  if (tree_status_ == BT::NodeStatus::SUCCESS ||
+      tree_status_ == BT::NodeStatus::FAILURE) {
+    PublishMissionRuntimeStatus(tree_status_);
+    if (force) {
+      *error = "The task is already finished";
+      return false;
+    }
+    return true;
   }
 
   // Execute one Tick
-  BT::NodeStatus status = tree_.tickOnce();
+  BT::NodeStatus status;
+  try {
+    status = tree_.tickOnce();
+  } catch (const std::exception& e) {
+    tree_.haltTree();
+    tree_status_ = BT::NodeStatus::FAILURE;
+    *error = std::string("Mission tree tick failed: ") + e.what();
+    PublishMissionRuntimeStatus(tree_status_);
+    return false;
+  }
+  tree_status_ = status;
   PublishMissionRuntimeStatus(status);
 
   if (status == BT::NodeStatus::SUCCESS) {
@@ -417,6 +496,78 @@ void MissionComponent::OnTimer() {
     AERROR << "Mission [" << MissionContext::Instance()->GetCurrentMissionId()
            << "] Failed.";
   }
+  return true;
+}
+
+std::vector<std::string> MissionComponent::RegisteredTasks() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return factory_.registeredBehaviorTrees();
+}
+
+std::string MissionComponent::NodeModels() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return BT::writeTreeNodesModelXML(factory_, true);
+}
+
+MissionTreeSnapshot MissionComponent::TreeSnapshot() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  uint64_t sequence;
+  {
+    std::lock_guard<std::mutex> transitions_lock(transitions_mutex_);
+    sequence = transition_sequence_;
+  }
+  MissionTreeSnapshot snapshot{tree_revision_, sequence, tree_status_, {}, {}};
+  if (tree_.rootNode()) {
+    snapshot.xml = BT::WriteTreeToXML(tree_, true, true);
+    tree_.applyVisitor([&snapshot](const BT::TreeNode* node) {
+      const auto* move = dynamic_cast<const MoveToNode*>(node);
+      snapshot.nodes.push_back(
+          {node->UID(), node->fullPath(), node->status(),
+           move && node->status() == BT::NodeStatus::RUNNING
+               ? move->ActiveCommandId()
+               : std::string()});
+    });
+  }
+  return snapshot;
+}
+
+std::vector<MissionNodeTransition> MissionComponent::TakeTransitions() {
+  std::lock_guard<std::mutex> lock(transitions_mutex_);
+  std::vector<MissionNodeTransition> result;
+  result.swap(transitions_);
+  return result;
+}
+
+void MissionComponent::SetTickEnabled(bool enabled) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  tick_enabled_ = enabled;
+}
+
+bool MissionComponent::Step(std::string* error) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (tick_enabled_) {
+    *error = "Pause automatic ticking before stepping";
+    return false;
+  }
+  return TickLocked(true, error);
+}
+
+bool MissionComponent::Halt(std::string* error) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (MissionContext::Instance()
+          ->GetMissionCommandSnapshot()
+          .pending_directive_identity.has_revision()) {
+    *error =
+        "Wait for the pending planning directive to be acknowledged "
+        "before stopping";
+    return false;
+  }
+  tick_enabled_ = false;
+  if (tree_.rootNode()) {
+    tree_.haltTree();
+    tree_status_ = BT::NodeStatus::IDLE;
+  }
+  return true;
 }
 
 void MissionComponent::PublishMissionRuntimeStatus(BT::NodeStatus tree_status) {
@@ -529,6 +680,8 @@ void MissionComponent::PublishMissionRuntimeStatus(BT::NodeStatus tree_status) {
     AERROR << "Failed to publish Mission runtime/request-result observation";
   }
 }
+
+CYBER_REGISTER_COMPONENT(MissionComponent)
 
 }  // namespace mission
 }  // namespace apollo

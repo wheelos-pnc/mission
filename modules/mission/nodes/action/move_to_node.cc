@@ -17,10 +17,15 @@
 
 #include "modules/mission/nodes/action/move_to_node.h"
 
+#include <memory>
 #include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
 
 #include "cyber/common/log.h"
 #include "cyber/time/time.h"
+#include "modules/mission/common/mission_context.h"
 
 namespace apollo {
 namespace mission {
@@ -39,27 +44,67 @@ std::string BuildMoveToCommandId(const std::string& node_name) {
   return oss.str();
 }
 
+class MissionMoveToExecution : public MoveToExecution {
+ public:
+  bool Start(const std::string& node_name, const apollo::common::PointENU& goal,
+             std::string* command_id) override {
+    planning::PlanningCommand command;
+    *command_id = BuildMoveToCommandId(node_name);
+    command.set_command_id(*command_id);
+    command.set_action(planning::COMMAND_ACTIVATE);
+    command.set_requested_scene(planning::SCENE_LANE_CRUISE);
+    command.set_preferred_mode(planning::MODE_LANE_GRAPH);
+    command.set_preemptible(true);
+    *command.mutable_goal()->mutable_goal_pose() = goal;
+    return MissionContext::Instance()->SendPlanningCommand(command);
+  }
+
+  BT::NodeStatus Poll(const std::string& command_id) override {
+    const auto command_status =
+        MissionContext::Instance()->GetCommandLifecycleStatus(command_id);
+    if (command_status.state == CommandLifecycleState::kCompleted) {
+      AINFO << "MoveToNode: Completed by planning runtime status";
+      return BT::NodeStatus::SUCCESS;
+    }
+    if (command_status.state == CommandLifecycleState::kFailed ||
+        command_status.state == CommandLifecycleState::kCancelled) {
+      AERROR << "MoveToNode: Command lifecycle failed: "
+             << command_status.reason;
+      return BT::NodeStatus::FAILURE;
+    }
+    return BT::NodeStatus::RUNNING;
+  }
+
+  bool Cancel(const std::string& command_id) override {
+    planning::PlanningCommand command;
+    command.set_command_id(command_id);
+    command.set_action(planning::COMMAND_CANCEL);
+    command.set_requested_scene(planning::SCENE_LANE_CRUISE);
+    command.set_preferred_mode(planning::MODE_LANE_GRAPH);
+    return MissionContext::Instance()->SendPlanningCommand(command);
+  }
+};
+
 }  // namespace
+
+MoveToNode::MoveToNode(const std::string& name, const BT::NodeConfig& config)
+    : MoveToNode(name, config, std::make_shared<MissionMoveToExecution>()) {}
+
+MoveToNode::MoveToNode(const std::string& name, const BT::NodeConfig& config,
+                       std::shared_ptr<MoveToExecution> execution)
+    : BT::StatefulActionNode(name, config), execution_(std::move(execution)) {
+  if (!execution_) {
+    throw std::invalid_argument("MoveTo execution adapter is required");
+  }
+}
 
 BT::NodeStatus MoveToNode::onStart() {
   apollo::common::PointENU target_pose;
-
-  // Retrieve data from the port, If the XML is written as <MoveTo
-  // goal="{Station_A}" />, the value will be automatically retrieved from the
-  // blackboard.
   if (!getInput<apollo::common::PointENU>("goal", target_pose)) {
     throw BT::RuntimeError("missing required input [goal]");
   }
-
-  planning::PlanningCommand command;
-  current_command_id_ = BuildMoveToCommandId(name());
-  command.set_command_id(current_command_id_);
-  command.set_action(planning::COMMAND_ACTIVATE);
-  command.set_requested_scene(planning::SCENE_LANE_CRUISE);
-  command.set_preferred_mode(planning::MODE_LANE_GRAPH);
-  command.set_preemptible(true);
-  *command.mutable_goal()->mutable_goal_pose() = target_pose;
-  if (!MissionContext::Instance()->SendPlanningCommand(command)) {
+  if (!execution_->Start(name(), target_pose, &current_command_id_) ||
+      current_command_id_.empty()) {
     AERROR << "MoveToNode: Failed to submit task";
     current_command_id_.clear();
     return BT::NodeStatus::FAILURE;
@@ -72,21 +117,12 @@ BT::NodeStatus MoveToNode::onRunning() {
     AERROR << "MoveToNode: Missing active command_id while running";
     return BT::NodeStatus::FAILURE;
   }
-  const auto command_status =
-      MissionContext::Instance()->GetCommandLifecycleStatus(
-          current_command_id_);
-  if (command_status.state == CommandLifecycleState::kCompleted) {
-    AINFO << "MoveToNode: Completed by planning runtime status";
-    return BT::NodeStatus::SUCCESS;
+  const auto status = execution_->Poll(current_command_id_);
+  if (status != BT::NodeStatus::RUNNING && status != BT::NodeStatus::SUCCESS &&
+      status != BT::NodeStatus::FAILURE) {
+    throw BT::RuntimeError("MoveTo execution adapter returned invalid status");
   }
-
-  if (command_status.state == CommandLifecycleState::kFailed ||
-      command_status.state == CommandLifecycleState::kCancelled) {
-    AERROR << "MoveToNode: Command lifecycle failed: " << command_status.reason;
-    return BT::NodeStatus::FAILURE;
-  }
-
-  return BT::NodeStatus::RUNNING;
+  return status;
 }
 
 void MoveToNode::onHalted() {
@@ -95,12 +131,7 @@ void MoveToNode::onHalted() {
     AERROR << "MoveToNode: Missing active command_id on halt";
     return;
   }
-  planning::PlanningCommand command;
-  command.set_command_id(current_command_id_);
-  command.set_action(planning::COMMAND_CANCEL);
-  command.set_requested_scene(planning::SCENE_LANE_CRUISE);
-  command.set_preferred_mode(planning::MODE_LANE_GRAPH);
-  if (!MissionContext::Instance()->SendPlanningCommand(command)) {
+  if (!execution_->Cancel(current_command_id_)) {
     AERROR << "MoveToNode: Failed to submit cancellation";
   }
   current_command_id_.clear();

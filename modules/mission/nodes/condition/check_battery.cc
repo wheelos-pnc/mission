@@ -17,8 +17,47 @@
 
 #include "modules/mission/nodes/condition/check_battery.h"
 
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+#include "cyber/common/log.h"
+#include "modules/mission/common/mission_context.h"
+
 namespace apollo {
 namespace mission {
+
+namespace {
+
+class MissionBatteryReading : public BatteryReading {
+ public:
+  bool Read(double* percentage) override {
+    auto chassis = MissionContext::Instance()->GetChassis();
+    if (!chassis) {
+      return false;
+    }
+    *percentage = chassis->battery_soc_percentage();
+    return true;
+  }
+};
+
+}  // namespace
+
+CheckBatteryNode::CheckBatteryNode(const std::string& name,
+                                   const BT::NodeConfig& config)
+    : BT::ConditionNode(name, config) {
+  reading_ = std::make_shared<MissionBatteryReading>();
+}
+
+CheckBatteryNode::CheckBatteryNode(const std::string& name,
+                                   const BT::NodeConfig& config,
+                                   std::shared_ptr<BatteryReading> reading)
+    : BT::ConditionNode(name, config), reading_(std::move(reading)) {
+  if (!reading_) {
+    throw std::invalid_argument("CheckBattery reading adapter is required");
+  }
+}
 
 BT::NodeStatus CheckBatteryNode::tick() {
   double min_soc = 0.0;
@@ -26,12 +65,13 @@ BT::NodeStatus CheckBatteryNode::tick() {
     return BT::NodeStatus::FAILURE;
   }
 
-  auto chassis = MissionContext::Instance()->GetChassis();
-  if (!chassis) {
+  double percentage = 0.0;
+  if (!reading_->Read(&percentage)) {
+    AERROR << "CheckBatteryNode: Battery reading unavailable";
     return BT::NodeStatus::FAILURE;
   }
 
-  if (chassis->battery_soc_percentage() < min_soc) {
+  if (percentage < min_soc) {
     return BT::NodeStatus::FAILURE;
   }
   return BT::NodeStatus::SUCCESS;

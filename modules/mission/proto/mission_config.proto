@@ -24,4 +24,7 @@ message MissionConfig {
       [default = "/apollo/mission/directive"];
   optional string mission_request_ledger_path = 8
       [default = "/apollo/data/mission-request-ledger.db"];
+
+  // Trusted native BT.CPP plugins, loaded before the tree XML files.
+  repeated string bt_plugin_path = 9;
 }

@@ -17,18 +17,31 @@
 
 #pragma once
 
+#include <memory>
+#include <string>
+
 #include "behaviortree_cpp/behavior_tree.h"
 
 #include "modules/mission/common/bt_type_converters.h"
-#include "modules/mission/common/mission_context.h"
 
 namespace apollo {
 namespace mission {
 
+class MoveToExecution {
+ public:
+  virtual ~MoveToExecution() = default;
+  virtual bool Start(const std::string& node_name,
+                     const apollo::common::PointENU& goal,
+                     std::string* command_id) = 0;
+  virtual BT::NodeStatus Poll(const std::string& command_id) = 0;
+  virtual bool Cancel(const std::string& command_id) = 0;
+};
+
 class MoveToNode : public BT::StatefulActionNode {
  public:
-  MoveToNode(const std::string& name, const BT::NodeConfig& config)
-      : BT::StatefulActionNode(name, config) {}
+  MoveToNode(const std::string& name, const BT::NodeConfig& config);
+  MoveToNode(const std::string& name, const BT::NodeConfig& config,
+             std::shared_ptr<MoveToExecution> execution);
 
   static BT::PortsList providedPorts() {
     return {BT::InputPort<apollo::common::PointENU>("goal")};
@@ -40,7 +53,10 @@ class MoveToNode : public BT::StatefulActionNode {
 
   void onHalted() override;
 
+  const std::string& ActiveCommandId() const { return current_command_id_; }
+
  private:
+  std::shared_ptr<MoveToExecution> execution_;
   std::string current_command_id_;
 };
 

@@ -20,8 +20,10 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "behaviortree_cpp/bt_factory.h"
+#include "behaviortree_cpp/loggers/abstract_logger.h"
 
 #include "modules/mission/proto/mission_config.pb.h"
 #include "wheelos_msgs/chassis_msgs/chassis.pb.h"
@@ -35,12 +37,43 @@
 namespace apollo {
 namespace mission {
 
+struct MissionNodeState {
+  uint16_t uid;
+  std::string path;
+  BT::NodeStatus status;
+  std::string command_id;
+};
+
+struct MissionNodeTransition {
+  uint64_t sequence;
+  uint16_t uid;
+  int64_t elapsed_ns;
+  BT::NodeStatus previous;
+  BT::NodeStatus current;
+};
+
+struct MissionTreeSnapshot {
+  uint64_t revision;
+  uint64_t sequence;
+  BT::NodeStatus tree_status;
+  std::string xml;
+  std::vector<MissionNodeState> nodes;
+};
+
 class MissionComponent : public ::apollo::cyber::Component<MissionRequest> {
  public:
   ~MissionComponent() override;
   bool Init() override;
 
   bool Proc(const std::shared_ptr<MissionRequest>& request) override;
+
+  std::vector<std::string> RegisteredTasks();
+  std::string NodeModels();
+  MissionTreeSnapshot TreeSnapshot();
+  std::vector<MissionNodeTransition> TakeTransitions();
+  void SetTickEnabled(bool enabled);
+  bool Step(std::string* error);
+  bool Halt(std::string* error);
 
  protected:
   void Clear() override;
@@ -50,6 +83,7 @@ class MissionComponent : public ::apollo::cyber::Component<MissionRequest> {
   bool InitCyberCommunication();
 
   void OnTimer();
+  bool TickLocked(bool force, std::string* error);
   void PublishMissionRuntimeStatus(BT::NodeStatus tree_status);
 
  private:
@@ -57,6 +91,13 @@ class MissionComponent : public ::apollo::cyber::Component<MissionRequest> {
 
   BT::BehaviorTreeFactory factory_;
   BT::Tree tree_;
+  BT::NodeStatus tree_status_ = BT::NodeStatus::IDLE;
+  bool tick_enabled_ = true;
+  uint64_t tree_revision_ = 0;
+  uint64_t transition_sequence_ = 0;
+  std::mutex transitions_mutex_;
+  std::vector<MissionNodeTransition> transitions_;
+  std::unique_ptr<BT::StatusChangeLogger> tree_logger_;
 
   std::shared_ptr<apollo::cyber::Reader<apollo::canbus::Chassis>>
       chassis_reader_;
@@ -72,8 +113,6 @@ class MissionComponent : public ::apollo::cyber::Component<MissionRequest> {
   bool owns_execution_state_ = false;
   std::mutex mutex_;
 };
-
-CYBER_REGISTER_COMPONENT(MissionComponent)
 
 }  // namespace mission
 }  // namespace apollo

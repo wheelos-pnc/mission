@@ -56,6 +56,7 @@ cc_library(
         "//modules/mission/common:mission_context",
         "@behaviortree_cpp",
         "@core//cyber",
+        "@wheelos_msgs//wheelos_msgs/planning_msgs:planning_command_cc_proto",
     ],
 )
 
@@ -64,7 +65,6 @@ cc_library(
     srcs = ["station_wait_node.cc"],
     hdrs = ["station_wait_node.h"],
     deps = [
-        "//modules/mission/common:mission_context",
         "@behaviortree_cpp",
         "@core//cyber",
     ],

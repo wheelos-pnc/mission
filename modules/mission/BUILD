@@ -13,6 +13,7 @@ cc_library(
     hdrs = ["mission_component.h"],
     copts = MISSION_COPTS,
     deps = [
+        "//modules/mission/common:bt_plugin_registry",
         "//modules/mission/common:mission_context",
         "//modules/mission/common:mission_request_contract",
         "//modules/mission/nodes/action",
@@ -46,6 +47,8 @@ cc_test(
     name = "mission_lifecycle_test",
     size = "small",
     srcs = ["mission_lifecycle_test.cc"],
+    data = ["//modules/mission/simulation:sim_agri_plugin.so"],
+    env = {"MISSION_TEST_PLUGIN": "$(location //modules/mission/simulation:sim_agri_plugin.so)"},
     deps = [
         ":mission_component_lib",
         "//modules/mission/common:mission_context",
